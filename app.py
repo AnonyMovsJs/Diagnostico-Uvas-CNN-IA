@@ -22,6 +22,7 @@ import base64
 from scipy import stats
 from sklearn.metrics import matthews_corrcoef, confusion_matrix
 import tempfile
+import shutil
 
 # ======= SISTEMA DE INTERNACIONALIZACIÓN =======
 TRANSLATIONS = {
@@ -1701,6 +1702,69 @@ MODEL_PATHS = {
     "Hybrid DenseNet": "models/Hybrid_DenseNet_Final.h5"
 }
 
+MODEL_DRIVE_FOLDER_ID = "1EnJAX4fIX2FXTrlB6N4zz1qLe8HDAFM6"
+
+
+def ensure_models_available():
+    """Garantiza que los modelos existan localmente, descargándolos si es necesario."""
+
+    os.makedirs("models", exist_ok=True)
+    missing_models = [path for path in MODEL_PATHS.values() if not os.path.exists(path)]
+
+    if not missing_models:
+        return True, {"downloaded": [], "missing": []}
+
+    try:
+        import gdown  # type: ignore
+    except Exception as exc:  # pragma: no cover - defensivo
+        return False, {"error": {"type": "import_gdown", "details": str(exc)}}
+
+    folder_url = f"https://drive.google.com/drive/folders/{MODEL_DRIVE_FOLDER_ID}"
+
+    try:
+        downloaded_items = gdown.download_folder(
+            url=folder_url,
+            output="models",
+            quiet=False,
+            use_cookies=False,
+            remaining_ok=True,
+        )
+    except Exception as exc:  # pragma: no cover - defensivo
+        return False, {"error": {"type": "download_failed", "details": str(exc)}}
+
+    downloaded_files = []
+    cleanup_candidates = set()
+    if downloaded_items:
+        for item in downloaded_items:
+            if not isinstance(item, str):
+                continue
+            if not item.endswith(".h5"):
+                continue
+
+            filename = os.path.basename(item)
+            dest_path = os.path.join("models", filename)
+            if os.path.abspath(item) != os.path.abspath(dest_path):
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.move(item, dest_path)
+                cleanup_candidates.add(os.path.dirname(item))
+            downloaded_files.append(dest_path)
+
+    for directory in sorted(cleanup_candidates, key=len, reverse=True):
+        if not directory or os.path.abspath(directory) == os.path.abspath("models"):
+            continue
+        try:
+            if not os.listdir(directory):
+                os.rmdir(directory)
+        except OSError:
+            continue
+
+    remaining_missing = [path for path in MODEL_PATHS.values() if not os.path.exists(path)]
+
+    return len(remaining_missing) == 0, {
+        "downloaded": downloaded_files,
+        "missing": remaining_missing,
+    }
+
 # Clases de enfermedades (ajusta según tus clases reales)
 DISEASE_CLASSES = ["Black_rot", "Esca", "Healthy", "Leaf_blight"]
 
@@ -1766,6 +1830,80 @@ if 'models_loaded' not in st.session_state:
 def load_models():
     """Carga todos los modelos pre-entrenados"""
     models = {}
+    lang = st.session_state.get('language', 'es')
+
+    ready, info = ensure_models_available()
+    if not ready:
+        error_messages = {
+            'es': "Ocurrió un problema al preparar los modelos.",
+            'en': "There was a problem preparing the models.",
+            'pt': "Ocorreu um problema ao preparar os modelos.",
+            'zh': "准备模型时出现问题。",
+        }
+        if "error" in info:
+            error_detail = info["error"]
+            if isinstance(error_detail, dict):
+                error_type = error_detail.get("type")
+                detail_text = error_detail.get("details", "")
+                if error_type == "import_gdown":
+                    specific_messages = {
+                        'es': "No se pudo importar gdown. Añade gdown a los requisitos o verifica la instalación.",
+                        'en': "Unable to import gdown. Please add it to requirements or check the installation.",
+                        'pt': "Não foi possível importar gdown. Adicione-o aos requisitos ou verifique a instalação.",
+                        'zh': "无法导入 gdown。请将其添加到依赖或检查安装。",
+                    }
+                elif error_type == "download_failed":
+                    specific_messages = {
+                        'es': "Fallo al descargar los modelos desde Google Drive. Revisa los permisos del enlace.",
+                        'en': "Failed to download models from Google Drive. Check the link permissions.",
+                        'pt': "Falha ao baixar os modelos do Google Drive. Verifique as permissões do link.",
+                        'zh': "从 Google Drive 下载模型失败。请检查链接权限。",
+                    }
+                else:
+                    specific_messages = {
+                        'es': "Error desconocido al descargar modelos.",
+                        'en': "Unknown error while downloading models.",
+                        'pt': "Erro desconhecido ao baixar modelos.",
+                        'zh': "下载模型时出现未知错误。",
+                    }
+                message = specific_messages.get(lang, specific_messages['es'])
+                if detail_text:
+                    message = f"{message}\n{detail_text}"
+                st.error(message)
+            else:
+                st.error(info["error"])
+        else:
+            st.error(error_messages.get(lang, error_messages['es']))
+        if info.get("missing"):
+            missing_header = {
+                'es': "No se encontraron los siguientes modelos:",
+                'en': "The following models could not be found:",
+                'pt': "Não foram encontrados os seguintes modelos:",
+                'zh': "未找到以下模型：",
+            }
+            missing_hint = {
+                'es': "Verifica los permisos de los archivos en Google Drive.",
+                'en': "Check the Google Drive file permissions.",
+                'pt': "Verifique as permissões dos arquivos no Google Drive.",
+                'zh': "请检查 Google Drive 文件的权限。",
+            }
+            warning_lines = [missing_header.get(lang, missing_header['es'])]
+            warning_lines.extend(f"• {os.path.basename(path)}" for path in info["missing"])
+            warning_lines.append(missing_hint.get(lang, missing_hint['es']))
+            st.warning("\n".join(warning_lines))
+        return models
+
+    if info.get("downloaded"):
+        success_header = {
+            'es': "Modelos descargados correctamente:",
+            'en': "Models downloaded successfully:",
+            'pt': "Modelos baixados com sucesso:",
+            'zh': "模型已成功下载：",
+        }
+        success_lines = [success_header.get(lang, success_header['es'])]
+        success_lines.extend(f"• {os.path.basename(path)}" for path in info["downloaded"])
+        st.success("\n".join(success_lines))
+
     for name, path in MODEL_PATHS.items():
         if os.path.exists(path):
             try:
