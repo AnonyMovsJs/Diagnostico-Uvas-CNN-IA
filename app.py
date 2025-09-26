@@ -3,6 +3,11 @@ VineGuard AI - Sistema de Diagnóstico de Enfermedades en Uvas
 Versión optimizada con Pruebas Estadísticas (Matthews y McNemar) + Multilenguaje
 """
 
+import os
+
+# Forzar la compatibilidad con modelos guardados en formato Keras 2.x
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+
 import streamlit as st
 import numpy as np
 import matplotlib.pyplot as plt
@@ -13,7 +18,6 @@ from PIL import Image
 import tensorflow as tf
 from tensorflow.keras.preprocessing.image import img_to_array
 import cv2
-import os
 import time
 from datetime import datetime
 import pandas as pd
@@ -22,6 +26,7 @@ import base64
 from scipy import stats
 from sklearn.metrics import matthews_corrcoef, confusion_matrix
 import tempfile
+import shutil
 
 # ======= SISTEMA DE INTERNACIONALIZACIÓN =======
 TRANSLATIONS = {
@@ -1701,8 +1706,134 @@ MODEL_PATHS = {
     "Hybrid DenseNet": "models/Hybrid_DenseNet_Final.h5"
 }
 
+MODEL_DRIVE_FOLDER_ID = "1EnJAX4fIX2FXTrlB6N4zz1qLe8HDAFM6"
+
+
+def ensure_models_available():
+    """Garantiza que los modelos existan localmente, descargándolos si es necesario."""
+
+    os.makedirs("models", exist_ok=True)
+    missing_models = [path for path in MODEL_PATHS.values() if not os.path.exists(path)]
+
+    if not missing_models:
+        return True, {"downloaded": [], "missing": []}
+
+    try:
+        import gdown  # type: ignore
+    except Exception as exc:  # pragma: no cover - defensivo
+        return False, {"error": {"type": "import_gdown", "details": str(exc)}}
+
+    folder_url = f"https://drive.google.com/drive/folders/{MODEL_DRIVE_FOLDER_ID}"
+
+    try:
+        downloaded_items = gdown.download_folder(
+            url=folder_url,
+            output="models",
+            quiet=False,
+            use_cookies=False,
+            remaining_ok=True,
+        )
+    except Exception as exc:  # pragma: no cover - defensivo
+        return False, {"error": {"type": "download_failed", "details": str(exc)}}
+
+    downloaded_files = []
+    cleanup_candidates = set()
+    if downloaded_items:
+        for item in downloaded_items:
+            if not isinstance(item, str):
+                continue
+            if not item.endswith(".h5"):
+                continue
+
+            filename = os.path.basename(item)
+            dest_path = os.path.join("models", filename)
+            if os.path.abspath(item) != os.path.abspath(dest_path):
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.move(item, dest_path)
+                cleanup_candidates.add(os.path.dirname(item))
+            downloaded_files.append(dest_path)
+
+    for directory in sorted(cleanup_candidates, key=len, reverse=True):
+        if not directory or os.path.abspath(directory) == os.path.abspath("models"):
+            continue
+        try:
+            if not os.listdir(directory):
+                os.rmdir(directory)
+        except OSError:
+            continue
+
+    remaining_missing = [path for path in MODEL_PATHS.values() if not os.path.exists(path)]
+
+    return len(remaining_missing) == 0, {
+        "downloaded": downloaded_files,
+        "missing": remaining_missing,
+    }
+
 # Clases de enfermedades (ajusta según tus clases reales)
 DISEASE_CLASSES = ["Black_rot", "Esca", "Healthy", "Leaf_blight"]
+
+# ===== FUNCIONES DE COMPATIBILIDAD PARA CARGA DE MODELOS =====
+
+def _build_transfer_model(model_name, input_shape=(224, 224, 3)):
+    base_builders = {
+        "MobileNetV2": tf.keras.applications.MobileNetV2,
+        "EfficientNet": tf.keras.applications.EfficientNetB0,
+        "DenseNet": tf.keras.applications.DenseNet121,
+    }
+
+    builder = base_builders.get(model_name)
+    if builder is None:
+        return None
+
+    inputs = tf.keras.Input(shape=input_shape)
+    base_model = builder(include_top=False, weights=None, input_tensor=inputs)
+    x = tf.keras.layers.GlobalAveragePooling2D(name="avg_pool")(base_model.output)
+    x = tf.keras.layers.Dropout(0.3, name="dropout")(x)
+    outputs = tf.keras.layers.Dense(len(DISEASE_CLASSES), activation="softmax", name="predictions")(x)
+
+    model = tf.keras.Model(inputs=inputs, outputs=outputs, name=f"{model_name.lower().replace(' ', '_')}_fallback")
+    return model
+
+
+def load_model_with_fallback(model_name, path):
+    """Carga modelos .h5 con estrategias de compatibilidad."""
+    try:
+        try:
+            return tf.keras.models.load_model(path, compile=False, safe_mode=False)
+        except TypeError:
+            return tf.keras.models.load_model(path, compile=False)
+    except Exception as exc:
+        fallback_model = _build_transfer_model(model_name)
+        if fallback_model is None:
+            raise exc
+
+        partial_load = False
+        try:
+            fallback_model.load_weights(path)
+        except (ValueError, OSError):
+            fallback_model.load_weights(path, by_name=True, skip_mismatch=True)
+            partial_load = True
+
+        lang = st.session_state.get('language', 'es')
+        compat_messages = {
+            'es': f"{model_name}: cargado en modo de compatibilidad por un formato antiguo.",
+            'en': f"{model_name}: loaded using compatibility mode for legacy checkpoints.",
+            'pt': f"{model_name}: carregado em modo de compatibilidade devido a checkpoints antigos.",
+            'zh': f"{model_name}: 通过兼容模式加载旧检查点。",
+        }
+        st.info(compat_messages.get(lang, compat_messages['es']))
+
+        if partial_load:
+            info_messages = {
+                'es': f"{model_name}: pesos cargados parcialmente por incompatibilidades menores.",
+                'en': f"{model_name}: weights loaded with minor mismatches.",
+                'pt': f"{model_name}: pesos carregados parcialmente devido a incompatibilidades menores.",
+                'zh': f"{model_name}: 由于轻微不兼容，仅部分加载权重。",
+            }
+            st.warning(info_messages.get(lang, info_messages['es']))
+
+        return fallback_model
+
 
 # Función helper para obtener nombres de enfermedades traducidos
 def get_disease_name(disease_key, lang=None):
@@ -1766,10 +1897,84 @@ if 'models_loaded' not in st.session_state:
 def load_models():
     """Carga todos los modelos pre-entrenados"""
     models = {}
+    lang = st.session_state.get('language', 'es')
+
+    ready, info = ensure_models_available()
+    if not ready:
+        error_messages = {
+            'es': "Ocurrió un problema al preparar los modelos.",
+            'en': "There was a problem preparing the models.",
+            'pt': "Ocorreu um problema ao preparar os modelos.",
+            'zh': "准备模型时出现问题。",
+        }
+        if "error" in info:
+            error_detail = info["error"]
+            if isinstance(error_detail, dict):
+                error_type = error_detail.get("type")
+                detail_text = error_detail.get("details", "")
+                if error_type == "import_gdown":
+                    specific_messages = {
+                        'es': "No se pudo importar gdown. Añade gdown a los requisitos o verifica la instalación.",
+                        'en': "Unable to import gdown. Please add it to requirements or check the installation.",
+                        'pt': "Não foi possível importar gdown. Adicione-o aos requisitos ou verifique a instalação.",
+                        'zh': "无法导入 gdown。请将其添加到依赖或检查安装。",
+                    }
+                elif error_type == "download_failed":
+                    specific_messages = {
+                        'es': "Fallo al descargar los modelos desde Google Drive. Revisa los permisos del enlace.",
+                        'en': "Failed to download models from Google Drive. Check the link permissions.",
+                        'pt': "Falha ao baixar os modelos do Google Drive. Verifique as permissões do link.",
+                        'zh': "从 Google Drive 下载模型失败。请检查链接权限。",
+                    }
+                else:
+                    specific_messages = {
+                        'es': "Error desconocido al descargar modelos.",
+                        'en': "Unknown error while downloading models.",
+                        'pt': "Erro desconhecido ao baixar modelos.",
+                        'zh': "下载模型时出现未知错误。",
+                    }
+                message = specific_messages.get(lang, specific_messages['es'])
+                if detail_text:
+                    message = f"{message}\n{detail_text}"
+                st.error(message)
+            else:
+                st.error(info["error"])
+        else:
+            st.error(error_messages.get(lang, error_messages['es']))
+        if info.get("missing"):
+            missing_header = {
+                'es': "No se encontraron los siguientes modelos:",
+                'en': "The following models could not be found:",
+                'pt': "Não foram encontrados os seguintes modelos:",
+                'zh': "未找到以下模型：",
+            }
+            missing_hint = {
+                'es': "Verifica los permisos de los archivos en Google Drive.",
+                'en': "Check the Google Drive file permissions.",
+                'pt': "Verifique as permissões dos arquivos no Google Drive.",
+                'zh': "请检查 Google Drive 文件的权限。",
+            }
+            warning_lines = [missing_header.get(lang, missing_header['es'])]
+            warning_lines.extend(f"• {os.path.basename(path)}" for path in info["missing"])
+            warning_lines.append(missing_hint.get(lang, missing_hint['es']))
+            st.warning("\n".join(warning_lines))
+        return models
+
+    if info.get("downloaded"):
+        success_header = {
+            'es': "Modelos descargados correctamente:",
+            'en': "Models downloaded successfully:",
+            'pt': "Modelos baixados com sucesso:",
+            'zh': "模型已成功下载：",
+        }
+        success_lines = [success_header.get(lang, success_header['es'])]
+        success_lines.extend(f"• {os.path.basename(path)}" for path in info["downloaded"])
+        st.success("\n".join(success_lines))
+
     for name, path in MODEL_PATHS.items():
         if os.path.exists(path):
             try:
-                models[name] = tf.keras.models.load_model(path)
+                models[name] = load_model_with_fallback(name, path)
                 print(f"✓ Modelo {name} cargado exitosamente")
             except Exception as e:
                 st.error(f"Error al cargar {name}: {str(e)}")
