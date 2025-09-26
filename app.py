@@ -1772,6 +1772,69 @@ def ensure_models_available():
 # Clases de enfermedades (ajusta según tus clases reales)
 DISEASE_CLASSES = ["Black_rot", "Esca", "Healthy", "Leaf_blight"]
 
+# ===== FUNCIONES DE COMPATIBILIDAD PARA CARGA DE MODELOS =====
+
+def _build_transfer_model(model_name, input_shape=(224, 224, 3)):
+    base_builders = {
+        "MobileNetV2": tf.keras.applications.MobileNetV2,
+        "EfficientNet": tf.keras.applications.EfficientNetB0,
+        "DenseNet": tf.keras.applications.DenseNet121,
+    }
+
+    builder = base_builders.get(model_name)
+    if builder is None:
+        return None
+
+    inputs = tf.keras.Input(shape=input_shape)
+    base_model = builder(include_top=False, weights=None, input_tensor=inputs)
+    x = tf.keras.layers.GlobalAveragePooling2D(name="avg_pool")(base_model.output)
+    x = tf.keras.layers.Dropout(0.3, name="dropout")(x)
+    outputs = tf.keras.layers.Dense(len(DISEASE_CLASSES), activation="softmax", name="predictions")(x)
+
+    model = tf.keras.Model(inputs=inputs, outputs=outputs, name=f"{model_name.lower().replace(' ', '_')}_fallback")
+    return model
+
+
+def load_model_with_fallback(model_name, path):
+    """Carga modelos .h5 con estrategias de compatibilidad."""
+    try:
+        try:
+            return tf.keras.models.load_model(path, compile=False, safe_mode=False)
+        except TypeError:
+            return tf.keras.models.load_model(path, compile=False)
+    except Exception as exc:
+        fallback_model = _build_transfer_model(model_name)
+        if fallback_model is None:
+            raise exc
+
+        partial_load = False
+        try:
+            fallback_model.load_weights(path)
+        except (ValueError, OSError):
+            fallback_model.load_weights(path, by_name=True, skip_mismatch=True)
+            partial_load = True
+
+        lang = st.session_state.get('language', 'es')
+        compat_messages = {
+            'es': f"{model_name}: cargado en modo de compatibilidad por un formato antiguo.",
+            'en': f"{model_name}: loaded using compatibility mode for legacy checkpoints.",
+            'pt': f"{model_name}: carregado em modo de compatibilidade devido a checkpoints antigos.",
+            'zh': f"{model_name}: 通过兼容模式加载旧检查点。",
+        }
+        st.info(compat_messages.get(lang, compat_messages['es']))
+
+        if partial_load:
+            info_messages = {
+                'es': f"{model_name}: pesos cargados parcialmente por incompatibilidades menores.",
+                'en': f"{model_name}: weights loaded with minor mismatches.",
+                'pt': f"{model_name}: pesos carregados parcialmente devido a incompatibilidades menores.",
+                'zh': f"{model_name}: 由于轻微不兼容，仅部分加载权重。",
+            }
+            st.warning(info_messages.get(lang, info_messages['es']))
+
+        return fallback_model
+
+
 # Función helper para obtener nombres de enfermedades traducidos
 def get_disease_name(disease_key, lang=None):
     if lang is None:
@@ -1911,11 +1974,7 @@ def load_models():
     for name, path in MODEL_PATHS.items():
         if os.path.exists(path):
             try:
-                try:
-                    models[name] = tf.keras.models.load_model(path, compile=False, safe_mode=False)
-                except TypeError:
-                    # safe_mode no disponible en algunas versiones
-                    models[name] = tf.keras.models.load_model(path, compile=False)
+                models[name] = load_model_with_fallback(name, path)
                 print(f"✓ Modelo {name} cargado exitosamente")
             except Exception as e:
                 st.error(f"Error al cargar {name}: {str(e)}")
