@@ -3,6 +3,11 @@ VineGuard AI - Sistema de Diagnóstico de Enfermedades en Uvas
 Versión optimizada con Pruebas Estadísticas (Matthews y McNemar) + Multilenguaje
 """
 
+import os
+
+# Forzar la compatibilidad con modelos guardados en formato Keras 2.x
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+
 import streamlit as st
 import numpy as np
 import matplotlib.pyplot as plt
@@ -13,7 +18,6 @@ from PIL import Image
 import tensorflow as tf
 from tensorflow.keras.preprocessing.image import img_to_array
 import cv2
-import os
 import time
 from datetime import datetime
 import pandas as pd
@@ -1907,7 +1911,11 @@ def load_models():
     for name, path in MODEL_PATHS.items():
         if os.path.exists(path):
             try:
-                models[name] = tf.keras.models.load_model(path)
+                try:
+                    models[name] = tf.keras.models.load_model(path, compile=False, safe_mode=False)
+                except TypeError:
+                    # safe_mode no disponible en algunas versiones
+                    models[name] = tf.keras.models.load_model(path, compile=False)
                 print(f"✓ Modelo {name} cargado exitosamente")
             except Exception as e:
                 st.error(f"Error al cargar {name}: {str(e)}")
